@@ -1,0 +1,510 @@
+//+------------------------------------------------------------------+
+//|                                         GoldBreakoutBot_v1.mq5   |
+//|                                            Simple Range Breakout |
+//|                                                        Version 1.0 |
+//+------------------------------------------------------------------+
+#property copyright "Gold Breakout Bot v1.0"
+#property version   "1.0"
+#property description "Simple Gold Range Breakout - Basic Mechanism"
+
+//--- Include necessary libraries
+#include <Trade\Trade.mqh>
+
+//--- Input parameters
+input int    RangeStartHour     = 3;      // Range Start Hour
+input int    RangeStartMinute   = 5;      // Range Start Minute  
+input int    RangeEndHour       = 6;      // Range End Hour
+input int    RangeEndMinute     = 5;      // Range End Minute
+input int    CloseHour          = 18;     // Close Positions Hour
+input int    CloseMinute        = 55;     // Close Positions Minute
+input double RiskPercent        = 2.0;    // Risk Percentage of Balance per Trade
+input double StopLossPercent    = 1.0;    // Stop Loss Percentage
+input bool   EnableDebug        = true;   // Enable Debug Messages
+
+//--- Global variables
+CTrade trade;
+
+//--- Range variables
+double rangeHigh = 0;
+double rangeLow = 0;
+bool isCalculatingRange = false;
+bool ordersPlaced = false;
+
+//--- Order tickets
+ulong buyStopTicket = 0;
+ulong sellStopTicket = 0;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit() {
+    trade.SetExpertMagicNumber(12345);
+    Print("Gold Breakout Bot v1.0 initialized");
+    return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick() {
+    //--- Check if it's a new day
+    if (IsNewDay()) {
+        ResetForNewDay();
+    }
+    
+    //--- Range calculation time
+    if (IsRangeTime()) {
+        if (!isCalculatingRange) {
+            StartRangeCalculation();
+        }
+        UpdateRange();
+    }
+    
+    //--- Place orders after range period ends
+    if (IsOrderPlacementTime() && !ordersPlaced && rangeHigh > 0 && rangeLow > 0) {
+        PlaceBreakoutOrders();
+    }
+    
+    //--- Check orders and positions continuously
+    if (ordersPlaced) {
+        CheckOrdersAndPositions();
+    }
+    
+    //--- Close all at specified time
+    if (IsCloseTime()) {
+        CloseAllPositionsAndOrders();
+    }
+}
+
+//+------------------------------------------------------------------+
+//| Time check functions                                            |
+//+------------------------------------------------------------------+
+bool IsRangeTime() {
+    MqlDateTime dt;
+    TimeToStruct(TimeCurrent(), dt);
+    
+    int currentMinutes = dt.hour * 60 + dt.min;
+    int startMinutes = RangeStartHour * 60 + RangeStartMinute;
+    int endMinutes = RangeEndHour * 60 + RangeEndMinute;
+    
+    return (currentMinutes >= startMinutes && currentMinutes < endMinutes);
+}
+
+bool IsOrderPlacementTime() {
+    MqlDateTime dt;
+    TimeToStruct(TimeCurrent(), dt);
+    
+    int currentMinutes = dt.hour * 60 + dt.min;
+    int placementTime = RangeEndHour * 60 + RangeEndMinute;
+    
+    return (currentMinutes == placementTime); // Exactly at 06:05
+}
+
+bool IsCloseTime() {
+    MqlDateTime dt;
+    TimeToStruct(TimeCurrent(), dt);
+    
+    return (dt.hour == CloseHour && dt.min == CloseMinute);
+}
+
+bool IsNewDay() {
+    static int lastDay = -1;
+    MqlDateTime dt;
+    TimeToStruct(TimeCurrent(), dt);
+    
+    if (dt.day != lastDay) {
+        lastDay = dt.day;
+        return(true);
+    }
+    return(false);
+}
+
+//+------------------------------------------------------------------+
+//| Range calculation functions                                      |
+//+------------------------------------------------------------------+
+void StartRangeCalculation() {
+    rangeHigh = 0;
+    rangeLow = 0;
+    isCalculatingRange = true;
+    ordersPlaced = false;
+    
+    if (EnableDebug) Print("Started range calculation");
+}
+
+void UpdateRange() {
+    double currentHigh = iHigh(_Symbol, PERIOD_M1, 0);
+    double currentLow = iLow(_Symbol, PERIOD_M1, 0);
+    
+    if (rangeHigh == 0 || currentHigh > rangeHigh) {
+        rangeHigh = currentHigh;
+    }
+    
+    if (rangeLow == 0 || currentLow < rangeLow) {
+        rangeLow = currentLow;
+    }
+    
+    // Debug every 30 minutes
+    static datetime lastDebugTime = 0;
+    if (EnableDebug && TimeCurrent() - lastDebugTime > 1800) {
+        Print("Range Update - High: ", rangeHigh, " Low: ", rangeLow, 
+              " Size: ", (rangeHigh - rangeLow) / _Point / 10, " pips");
+        lastDebugTime = TimeCurrent();
+    }
+}
+
+//+------------------------------------------------------------------+
+//| Order placement function                                         |
+//+------------------------------------------------------------------+
+void PlaceBreakoutOrders() {
+    if (EnableDebug) {
+        Print("=== Placing Breakout Orders ===");
+        Print("Current Time: ", TimeToString(TimeCurrent()));
+        Print("Current Bid: ", SymbolInfoDouble(_Symbol, SYMBOL_BID));
+        Print("Current Ask: ", SymbolInfoDouble(_Symbol, SYMBOL_ASK));
+        Print("Spread: ", SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
+    }
+    
+    // Cancel any existing orders first
+    CancelBuyStop();
+    CancelSellStop();
+    
+    //--- Calculate entry prices (small buffer)
+    double buyPrice = NormalizeDouble(rangeHigh + (2 * _Point * 10), _Digits); // 2 pip buffer
+    double sellPrice = NormalizeDouble(rangeLow - (2 * _Point * 10), _Digits);
+    
+    if (EnableDebug) {
+        Print("Range High: ", rangeHigh);
+        Print("Range Low: ", rangeLow);
+        Print("Range Size: ", NormalizeDouble((rangeHigh - rangeLow) / _Point / 10, 1), " pips");
+        Print("Buy Stop Price: ", buyPrice);
+        Print("Sell Stop Price: ", sellPrice);
+    }
+    
+    //--- Calculate stop losses
+    double buyStopLoss = NormalizeDouble(buyPrice - (buyPrice * StopLossPercent / 100), _Digits);
+    double sellStopLoss = NormalizeDouble(sellPrice + (sellPrice * StopLossPercent / 100), _Digits);
+    
+    //--- Calculate position sizes
+    double buyLots = NormalizeDouble(CalculateLotSize(buyPrice, buyStopLoss), 2);
+    double sellLots = NormalizeDouble(CalculateLotSize(sellPrice, sellStopLoss), 2);
+    
+    //--- Set order filling type
+    trade.SetTypeFillingBySymbol(_Symbol);
+    
+    //--- Check if market is closed
+    if (!MQLInfoInteger(MQL_TRADE_ALLOWED)) {
+        Print("Trading not allowed!");
+        return;
+    }
+    
+    //--- Check if symbol is available for trading
+    if (!SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE)) {
+        Print("Symbol not available for trading!");
+        return;
+    }
+    
+    //--- Place buy stop order
+    if (trade.BuyStop(buyLots, buyPrice, _Symbol, buyStopLoss, 0, ORDER_TIME_DAY, 0, "Gold Breakout Buy")) {
+        buyStopTicket = trade.ResultOrder();
+        if (EnableDebug) {
+            Print("Buy Stop placed successfully:");
+            Print("Ticket: ", buyStopTicket);
+            Print("Price: ", buyPrice);
+            Print("Stop Loss: ", buyStopLoss);
+            Print("Lots: ", buyLots);
+        }
+    } else {
+        Print("Failed to place Buy Stop: ", trade.ResultRetcode(), " - ", trade.ResultComment());
+        Print("Error details - Price: ", buyPrice, " Lots: ", buyLots, " SL: ", buyStopLoss);
+    }
+    
+    //--- Place sell stop order  
+    if (trade.SellStop(sellLots, sellPrice, _Symbol, sellStopLoss, 0, ORDER_TIME_DAY, 0, "Gold Breakout Sell")) {
+        sellStopTicket = trade.ResultOrder();
+        if (EnableDebug) {
+            Print("Sell Stop placed successfully:");
+            Print("Ticket: ", sellStopTicket);
+            Print("Price: ", sellPrice);
+            Print("Stop Loss: ", sellStopLoss);
+            Print("Lots: ", sellLots);
+        }
+    } else {
+        Print("Failed to place Sell Stop: ", trade.ResultRetcode(), " - ", trade.ResultComment());
+        Print("Error details - Price: ", sellPrice, " Lots: ", sellLots, " SL: ", sellStopLoss);
+    }
+    
+    ordersPlaced = true;
+    isCalculatingRange = false;
+}
+
+//+------------------------------------------------------------------+
+//| Position size calculation                                        |
+//+------------------------------------------------------------------+
+double CalculateLotSize(double entryPrice, double stopLoss) {
+    // Always use percentage-based risk calculation
+    double accountBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+    double riskAmount = accountBalance * RiskPercent / 100.0;
+    double stopDistance = MathAbs(entryPrice - stopLoss);
+    
+    if (EnableDebug) {
+        Print("=== Position Size Calculation ===");
+        Print("Account Balance: $", accountBalance);
+        Print("Risk Percentage: ", RiskPercent, "%");
+        Print("Risk Amount: $", riskAmount);
+        Print("Entry Price: ", entryPrice);
+        Print("Stop Loss: ", stopLoss);
+        Print("Stop Distance: ", stopDistance);
+    }
+    
+    //--- Calculate risk per lot
+    double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+    double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+    double riskPerLot = (stopDistance / tickSize) * tickValue;
+    
+    if (EnableDebug) {
+        Print("Tick Value: ", tickValue);
+        Print("Tick Size: ", tickSize);
+        Print("Risk Per Lot: $", riskPerLot);
+    }
+    
+    //--- Calculate lot size
+    double lots = riskAmount / riskPerLot;
+    
+    //--- Get symbol constraints
+    double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+    double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+    double stepLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+    
+    if (EnableDebug) {
+        Print("Calculated Lots (raw): ", lots);
+        Print("Min Lot: ", minLot);
+        Print("Max Lot: ", maxLot);
+        Print("Step Lot: ", stepLot);
+    }
+    
+    //--- Handle very small lot sizes
+    if (lots < minLot) {
+        if (EnableDebug) {
+            Print("WARNING: Calculated lot size (", lots, ") is below minimum (", minLot, ")");
+            Print("Using minimum lot size. Risk will be higher than intended.");
+        }
+        lots = minLot;
+    }
+    
+    //--- Normalize to valid lot size
+    lots = MathMax(minLot, MathMin(maxLot, lots));
+    lots = NormalizeDouble(lots / stepLot, 0) * stepLot;
+    
+    //--- Final validation
+    if (lots < minLot) {
+        lots = minLot;
+    }
+    
+    // Calculate actual risk with final lot size
+    double actualRisk = riskPerLot * lots;
+    double actualRiskPercent = (actualRisk / accountBalance) * 100.0;
+    
+    if (EnableDebug) {
+        Print("Final Lot Size: ", lots);
+        Print("Actual Risk Amount: $", actualRisk);
+        Print("Actual Risk Percentage: ", actualRiskPercent, "%");
+        
+        if (actualRiskPercent > RiskPercent * 1.5) {
+            Print("WARNING: Actual risk (", actualRiskPercent, "%) is much higher than intended (", RiskPercent, "%)");
+        }
+    }
+    
+    return lots;
+}
+
+//+------------------------------------------------------------------+
+//| Order monitoring function                                        |
+//+------------------------------------------------------------------+
+void CheckTriggeredOrders() {
+    if (buyStopTicket > 0 || sellStopTicket > 0) {
+        bool buyExists = false;
+        bool sellExists = false;
+        
+        // Check all pending orders
+        for(int i = OrdersTotal() - 1; i >= 0; i--) {
+            if(OrderGetTicket(i) > 0) {
+                ulong ticket = OrderGetTicket(i);
+                if(ticket == buyStopTicket) buyExists = true;
+                if(ticket == sellStopTicket) sellExists = true;
+            }
+        }
+        
+        // If buy stop is missing and was previously active, it was triggered
+        if (!buyExists && buyStopTicket > 0) {
+            if (EnableDebug) Print("Buy Stop triggered - cancelling Sell Stop");
+            CancelSellStop();
+            buyStopTicket = 0;
+        }
+        
+        // If sell stop is missing and was previously active, it was triggered
+        if (!sellExists && sellStopTicket > 0) {
+            if (EnableDebug) Print("Sell Stop triggered - cancelling Buy Stop");
+            CancelBuyStop();
+            sellStopTicket = 0;
+        }
+    }
+}
+
+void CancelBuyStop() {
+    if (buyStopTicket > 0) {
+        if (trade.OrderDelete(buyStopTicket)) {
+            if (EnableDebug) Print("Buy Stop cancelled");
+        }
+        buyStopTicket = 0;
+    }
+}
+
+void CancelSellStop() {
+    if (sellStopTicket > 0) {
+        if (trade.OrderDelete(sellStopTicket)) {
+            if (EnableDebug) Print("Sell Stop cancelled");
+        }
+        sellStopTicket = 0;
+    }
+}
+
+void CheckOrdersAndPositions() {
+    static datetime lastCheck = 0;
+    datetime currentTime = TimeCurrent();
+    
+    // Log every 5 seconds
+    if (currentTime - lastCheck >= 5) {
+        if (EnableDebug) {
+            Print("=== Order Status Check ===");
+            Print("Current Time: ", TimeToString(currentTime));
+            Print("Current Bid: ", SymbolInfoDouble(_Symbol, SYMBOL_BID));
+            Print("Current Ask: ", SymbolInfoDouble(_Symbol, SYMBOL_ASK));
+            Print("Orders Total: ", OrdersTotal());
+            Print("Positions Total: ", PositionsTotal());
+            Print("Buy Stop Ticket: ", buyStopTicket);
+            Print("Sell Stop Ticket: ", sellStopTicket);
+        }
+        lastCheck = currentTime;
+    }
+    
+    // Check pending orders
+    bool buyOrderExists = false;
+    bool sellOrderExists = false;
+    
+    // First check all pending orders
+    for (int i = OrdersTotal() - 1; i >= 0; i--) {
+        ulong ticket = OrderGetTicket(i);
+        if (ticket > 0) {
+            if (OrderGetString(ORDER_SYMBOL) == _Symbol) {
+                ENUM_ORDER_TYPE orderType = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+                double orderPrice = OrderGetDouble(ORDER_PRICE_OPEN);
+                
+                if (ticket == buyStopTicket) {
+                    buyOrderExists = true;
+                    if (EnableDebug) Print("Buy Stop still active at ", orderPrice);
+                }
+                if (ticket == sellStopTicket) {
+                    sellOrderExists = true;
+                    if (EnableDebug) Print("Sell Stop still active at ", orderPrice);
+                }
+            }
+        }
+    }
+    
+    // Now check if we have any positions
+    bool hasPosition = false;
+    for (int i = PositionsTotal() - 1; i >= 0; i--) {
+        ulong posTicket = PositionGetTicket(i);
+        if (posTicket > 0 && PositionGetString(POSITION_SYMBOL) == _Symbol) {
+            hasPosition = true;
+            ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+            double posPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+            double posProfit = PositionGetDouble(POSITION_PROFIT);
+            
+            if (EnableDebug) {
+                Print("Active Position: Type=", (posType == POSITION_TYPE_BUY ? "Buy" : "Sell"),
+                      " Price=", posPrice,
+                      " Profit=", posProfit);
+            }
+            
+            // If we have a position, cancel any remaining pending orders
+            if (buyOrderExists) CancelBuyStop();
+            if (sellOrderExists) CancelSellStop();
+            break;
+        }
+    }
+    
+    // Check for triggered orders
+    if (!buyOrderExists && buyStopTicket > 0) {
+        if (EnableDebug) Print("Buy Stop was triggered or removed");
+        CancelSellStop();
+        buyStopTicket = 0;
+    }
+    
+    if (!sellOrderExists && sellStopTicket > 0) {
+        if (EnableDebug) Print("Sell Stop was triggered or removed");
+        CancelBuyStop();
+        sellStopTicket = 0;
+    }
+    
+    // Check if orders are too far from current price
+    double currentBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+    double currentAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+    
+    if (buyStopTicket > 0 && buyOrderExists) {
+        double buyOrderPrice = 0;
+        if (OrderSelect((int)buyStopTicket)) {
+            buyOrderPrice = OrderGetDouble(ORDER_PRICE_OPEN);
+            double distance = (buyOrderPrice - currentAsk) / _Point / 10;
+            if (EnableDebug) Print("Buy Stop distance from Ask: ", distance, " pips");
+        }
+    }
+    
+    if (sellStopTicket > 0 && sellOrderExists) {
+        double sellOrderPrice = 0;
+        if (OrderSelect((int)sellStopTicket)) {
+            sellOrderPrice = OrderGetDouble(ORDER_PRICE_OPEN);
+            double distance = (currentBid - sellOrderPrice) / _Point / 10;
+            if (EnableDebug) Print("Sell Stop distance from Bid: ", distance, " pips");
+        }
+    }
+}
+
+//+------------------------------------------------------------------+
+//| Daily close function                                             |
+//+------------------------------------------------------------------+
+void CloseAllPositionsAndOrders() {
+    if (EnableDebug) Print("Daily close time - closing all positions and orders");
+    
+    //--- Close all open positions
+    for (int i = PositionsTotal() - 1; i >= 0; i--) {
+        ulong ticket = PositionGetTicket(i);
+        if (ticket > 0) {
+            if (PositionGetString(POSITION_SYMBOL) == _Symbol) {
+                double profit = PositionGetDouble(POSITION_PROFIT);
+                
+                if (trade.PositionClose(ticket)) {
+                    if (EnableDebug) Print("Position closed: Ticket=", ticket, " Profit=", profit);
+                }
+            }
+        }
+    }
+    
+    //--- Cancel all pending orders
+    CancelBuyStop();
+    CancelSellStop();
+}
+
+//+------------------------------------------------------------------+
+//| Reset function for new day                                       |
+//+------------------------------------------------------------------+
+void ResetForNewDay() {
+    if (EnableDebug) Print("New trading day started - resetting variables");
+    
+    rangeHigh = 0;
+    rangeLow = 0;
+    isCalculatingRange = false;
+    ordersPlaced = false;
+    buyStopTicket = 0;
+    sellStopTicket = 0;
+}
